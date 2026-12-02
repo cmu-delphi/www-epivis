@@ -990,6 +990,25 @@ export function fluViewV5Geo(regions: string): { geo_type: string; geo_value: st
   return null;
 }
 
+// v5 publishes no `wili` for state-level locations (states, NYC, NY minus NYC):
+// weighting by state population means nothing within one state, and v4's state
+// `wili` is identical to its `ili` (0 differences over 842 weeks for PA, CA, jfk
+// and ny_minus_jfk). So a state loaded from v5 gets its %wILI series from %ILI,
+// keeping %wILI - the default series, and what shared and epiportal links name -
+// available without v4. A group loaded from v4 already has %wILI and is left alone.
+function addStateWiliFromIli(group: DataGroup): void {
+  const datasets = group.datasets;
+  if (datasets.some((d) => d instanceof DataSet && d.title === '%wILI')) {
+    return;
+  }
+  const iliIndex = datasets.findIndex((d) => d instanceof DataSet && d.title === '%ILI');
+  if (iliIndex < 0) {
+    return;
+  }
+  const ili = datasets[iliIndex] as DataSet;
+  datasets.splice(iliIndex, 0, new DataSet(ili.data, '%wILI', ili.params));
+}
+
 export function importFluView({
   regions,
   issues,
@@ -1078,6 +1097,9 @@ export function importFluView({
       );
     })
     .then((ds) => {
+      if (ds instanceof DataGroup && v5Geo?.geo_type === 'state') {
+        addStateWiliFromIli(ds);
+      }
       // get inside the Promise and make sure its not null,
       // then enable display of 'percent weighted ILI' data
       if (ds instanceof DataGroup) {
