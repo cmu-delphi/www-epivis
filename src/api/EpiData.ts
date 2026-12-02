@@ -95,13 +95,27 @@ export function fetchImpl<T>(url: URL): Promise<T> {
 // generic epidata loader
 type ResponseSchema = 'v4' | 'v5';
 
+// How a v5 response's rows are split into series: either a column whose value names
+// the series, or a function deriving the name from the whole row (for sources where
+// one column is not enough, e.g. FluView ILINet's signal + age_group). A null key
+// means the row has no series of its own.
+export type SeriesKey = string | ((row: Record<string, unknown>) => string | null);
+
+function seriesKeyOf(seriesKey: SeriesKey, row: Record<string, unknown>): string | null {
+  if (typeof seriesKey === 'function') {
+    return seriesKey(row);
+  }
+  const value = row?.[seriesKey];
+  return value != null ? String(value) : null;
+}
+
 function loadEpidata(
   name: string,
   epidata: Record<string, unknown>[],
   columns: string[],
   columnRenamings: Record<string, string>,
   params: Record<string, unknown>,
-  seriesKey: string | undefined,
+  seriesKey: SeriesKey | undefined,
   responseSchema: ResponseSchema,
 ): DataGroup {
   const datasets: DataSet[] = [];
@@ -137,7 +151,7 @@ function loadEpidata(
           throw new Error(`missing reference_time column in response`);
         }
       }
-      const key = seriesKey && row?.[seriesKey] != null ? String(row[seriesKey]) : '';
+      const key = (seriesKey && seriesKeyOf(seriesKey, row)) ?? '';
       const bucket = seriesPoints.get(key) ?? [];
       bucket.push(new EpiPoint(date, row[col] as number));
       seriesPoints.set(key, bucket);
@@ -186,7 +200,7 @@ export function loadDataSet(
   additionalLabels: Record<string, string> = {},
   baseUrl: string = ENDPOINT,
   apiPath: string = endpoint,
-  seriesKey?: string,
+  seriesKey?: SeriesKey,
   expectedSeriesKeyValues?: string[],
   // extra fields stored on the resulting DataSets for display/title purposes only
   // (e.g. a human-readable label) - never sent as part of the API request
@@ -239,9 +253,8 @@ export function loadDataSet(
           const actualKeys = new Set(
             res
               .filter((row) => columns.some((col) => row[col] != null))
-              .map((row) => row[seriesKey])
-              .filter((value) => value != null)
-              .map((value) => String(value)),
+              .map((row) => seriesKeyOf(seriesKey, row))
+              .filter((value): value is string => value != null),
           );
           missingKeys = expectedSeriesKeyValues.filter((key) => !actualKeys.has(key));
         }
@@ -316,7 +329,7 @@ export interface FallbackRequestVariant {
   // explicitly whenever the URL path differs from the persisted `endpoint` key
   // (e.g. a v5 variant using the `viz` path under a `covidcast`-keyed endpoint).
   apiPath?: string;
-  seriesKey?: string;
+  seriesKey?: SeriesKey;
   expectedSeriesKeyValues?: string[];
   displayParams?: Record<string, unknown>;
 }
@@ -918,23 +931,36 @@ export function importFluSurv({
     });
 }
 
-// v5 signal names for ILINet. These deliberately keep v5's own spelling for the
-// age buckets (num_ili_age_0_4 and friends) rather than remapping them onto v4's
-// opaque num_age_0..5 indices: the v5 names state the age range outright, and an
-// incorrect index mapping would mislabel a series with no visible symptom.
-const FLUVIEW_ILINET_SIGNALS = [
-  'wili',
-  'ili',
-  'num_ili',
-  'num_patients',
-  'num_providers',
-  'num_ili_age_0_4',
-  'num_ili_age_5_24',
-  'num_ili_age_25_49',
-  'num_ili_age_25_64',
-  'num_ili_age_50_64',
-  'num_ili_age_65',
-];
+// v5 signal names for ILINet. v5 has no per-age signals: the age breakdown is the
+// `age_group` extra key on `num_ili`, so one `num_ili` request returns every age
+// group, with 'all' being the overall count. Every other signal is 'all' only.
+const FLUVIEW_ILINET_SIGNALS = ['wili', 'ili', 'num_ili', 'num_patients', 'num_providers'];
+
+// v5 `num_ili` age_group -> v4 column. Confirmed against live data rather than
+// inferred: for nat, every pair below is equal on both APIs (201040 and 202340 for
+// all but 25-64, which v4 last reports in 2010; 199740 for that one). Naming the
+// series with the v4 columns keeps both routes producing the same series names,
+// which is what shared links and epiportal's links match on (e.g. title num_age_0).
+const FLUVIEW_ILINET_AGE_GROUP_TO_V4: Record<string, string> = {
+  '0-4': 'num_age_0',
+  '5-24': 'num_age_1',
+  '25-64': 'num_age_2',
+  '25-49': 'num_age_3',
+  '50-64': 'num_age_4',
+  '65+': 'num_age_5',
+};
+
+// Series key for v5 ILINet rows: the signal for the 'all' age group, the v4 age
+// column for an age-specific `num_ili` row. An age group with no v4 equivalent
+// keeps a readable, distinct name rather than being folded into `num_ili`.
+export function fluViewV5SeriesKey(row: Record<string, unknown>): string | null {
+  const signal = row.signal != null ? String(row.signal) : null;
+  const ageGroup = row.age_group != null ? String(row.age_group) : 'all';
+  if (signal == null || ageGroup === 'all') {
+    return signal;
+  }
+  return (signal === 'num_ili' ? FLUVIEW_ILINET_AGE_GROUP_TO_V4[ageGroup] : undefined) ?? `${signal} ${ageGroup}`;
+}
 
 // Signal used to probe v5 availability on behalf of all of FLUVIEW_ILINET_SIGNALS.
 export const FLUVIEW_SENTINEL_SIGNAL = 'wili';
@@ -1045,7 +1071,7 @@ export function importFluView({
               // the two percentage signals keep the v4 display names so `defaultEnabled`
               // and shared-link title matching survive a v4/v5 switch.
               columnRenamings: { value: '', wili: '%wILI', ili: '%ILI' },
-              seriesKey: 'signal',
+              seriesKey: fluViewV5SeriesKey,
               displayParams: { regions, issues },
               baseUrl: CAST_API_V5_ENDPOINT,
             },
