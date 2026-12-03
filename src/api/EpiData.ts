@@ -332,6 +332,10 @@ export interface FallbackRequestVariant {
   seriesKey?: SeriesKey;
   expectedSeriesKeyValues?: string[];
   displayParams?: Record<string, unknown>;
+  // Credential for this variant's host, overriding loadDataSetWithFallback's
+  // `api_key`. Lets a v4 variant keep a v4-only key (e.g. FluView's `auth`) for the
+  // retry after an empty v5 answer, when `api_key` was chosen for the v5 request.
+  apiKey?: string;
 }
 
 // Checks v5 metadata for (source, signal) and dispatches to loadDataSet with
@@ -365,7 +369,7 @@ export function loadDataSetWithFallback(
       variant.fixedParams,
       variant.userParams,
       variant.columns,
-      api_key,
+      variant.apiKey ?? api_key,
       variant.columnRenamings ?? {},
       additionalLabels,
       variant.baseUrl,
@@ -1091,6 +1095,9 @@ export function importFluView({
             ili: '%ILI',
           },
           baseUrl: ENDPOINT,
+          // Also used when v5 answered empty and this is the retry: the key passed
+          // above is '' on the v5 route, which would send the retry anonymously.
+          apiKey: auth ?? '',
         },
         v5Geo == null
           ? null
