@@ -272,12 +272,16 @@ export function getDirectLinkImpl(state: SharedState): { url: URL; anySkipped: b
   let anySkipped = false;
   state.active.forEach((data) => {
     if (data.params) {
+      // A copy per entry: every series of one load shares a single params object (and
+      // shared-link entries share loads), so writing custom_title into it directly gave
+      // all of them the last title - and left it on the live series as a side effect.
+      const params = Array.isArray(data.params) ? [...data.params] : { ...data.params };
       const ds = {
         color: data.color,
         title: data.title,
-        params: data.params as unknown as Record<string, unknown>,
+        params: params as unknown as Record<string, unknown>,
       };
-      if (data.customTitle) {
+      if (data.customTitle && !Array.isArray(params)) {
         ds.params.custom_title = data.customTitle;
       }
       config.datasets.push(ds);
