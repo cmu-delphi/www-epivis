@@ -965,10 +965,22 @@ export function fluViewV5SeriesKey(row: Record<string, unknown>): string | null 
 // Signal used to probe v5 availability on behalf of all of FLUVIEW_ILINET_SIGNALS.
 export const FLUVIEW_SENTINEL_SIGNAL = 'wili';
 
+// The v4 regions v5 files as `state` under a different name, or that the v4 list
+// spells in lowercase (territories). v5's `state` geo_type also covers NYC and NY
+// minus NYC, under its own names. Each pair was checked against live data: for
+// ILINet every signal matches v4 exactly, over all 581-842 weeks each has.
+const FLUVIEW_V5_STATE_RENAMES: Record<string, string> = {
+  jfk: 'nyc',
+  ny_minus_jfk: 'ny_minus_nyc',
+  pr: 'pr',
+  vi: 'vi',
+};
+
 // v4 names every FluView region in one flat `regions` namespace; v5 splits them
-// across four geo types. Returns null for the regions v5 has no equivalent for at
-// all - `ny_minus_jfk`, the five territories and the three cities - which pins
-// those selections to v4 (see loadDataSetWithFallback's null `v5` variant).
+// across four geo types. Returns null for the regions v5 has no data for at all -
+// the other three territories (as, mp, gu) and the two remaining cities (ord, lax),
+// which v4 has nothing for either - which pins those selections to v4 (see
+// loadDataSetWithFallback's null `v5` variant).
 //
 // Case carries meaning in the v4 list and is what separates the groups here:
 // states are the only uppercase two-letter values, territories are lowercase.
@@ -987,7 +999,17 @@ export function fluViewV5Geo(regions: string): { geo_type: string; geo_value: st
   if (/^[A-Z]{2}$/.test(regions)) {
     return { geo_type: 'state', geo_value: regions.toLowerCase() };
   }
-  return null;
+  const renamed = FLUVIEW_V5_STATE_RENAMES[regions];
+  return renamed != null ? { geo_type: 'state', geo_value: renamed } : null;
+}
+
+// Display label for a FluView region. Links built elsewhere (e.g. epiportal) may
+// spell a territory in uppercase, `PR`, where the region list has `pr`; v4 and
+// v5 both accept either, so the label lookup does too rather than showing '?'.
+function fluViewRegionLabel(regions: string): string {
+  const exact = fluViewRegions.find((d) => d.value === regions);
+  const lower = regions.toLowerCase();
+  return (exact ?? fluViewRegions.find((d) => d.value.toLowerCase() === lower))?.label ?? '?';
 }
 
 // v5 publishes no `wili` for state-level locations (states, NYC, NY minus NYC):
@@ -1020,7 +1042,7 @@ export function importFluView({
   lag?: number | null;
   auth?: string;
 }): Promise<DataGroup | null> {
-  const regionLabel = fluViewRegions.find((d) => d.value === regions)?.label ?? '?';
+  const regionLabel = fluViewRegionLabel(regions);
   const additionalLabels = {
     titleLabel: 'ILINet (aka FluView)',
     selectionLabel: 'location: ' + regionLabel,
@@ -1138,7 +1160,7 @@ export function importFluViewClinical({
   issues?: number | null;
   lag?: number | null;
 }): Promise<DataGroup | null> {
-  const regionLabel = fluViewRegions.find((d) => d.value === regions)?.label ?? '?';
+  const regionLabel = fluViewRegionLabel(regions);
   const additionalLabels = {
     titleLabel: 'FluView Clinical',
     selectionLabel: 'location: ' + regionLabel,
