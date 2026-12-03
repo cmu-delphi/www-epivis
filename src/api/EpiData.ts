@@ -336,6 +336,11 @@ export interface FallbackRequestVariant {
   // `api_key`. Lets a v4 variant keep a v4-only key (e.g. FluView's `auth`) for the
   // retry after an empty v5 answer, when `api_key` was chosen for the v5 request.
   apiKey?: string;
+  // Group title for this variant's data, overriding loadDataSetWithFallback's
+  // `title`. Lets a v4 variant name a parameter v5 cannot honour (e.g. `lag`): the
+  // title passed in describes the v5 request, so a retry on v4 after an empty v5
+  // answer would otherwise label lagged data as unlagged.
+  title?: string;
 }
 
 // Checks v5 metadata for (source, signal) and dispatches to loadDataSet with
@@ -364,7 +369,7 @@ export function loadDataSetWithFallback(
     onNoData?: () => Promise<DataGroup | null>,
   ) =>
     loadDataSet(
-      title,
+      variant.title ?? title,
       variant.endpoint,
       variant.fixedParams,
       variant.userParams,
@@ -906,6 +911,9 @@ export function importFluSurv({
           userParams: { locations, issues, lag },
           columns: FLUSURV_RATE_SIGNALS,
           baseUrl: ENDPOINT,
+          // v4 honours `lag`, so its data - including a retry after an empty v5
+          // answer, when `title` above has dropped the lag - is titled with it.
+          title: appendIssueToTitle(`[API] FluSurv: ${regionLabel}`, { issues, lag }),
         },
         {
           // `endpoint` stays 'flusurv': it is the key persisted as `params._endpoint`
@@ -1110,6 +1118,8 @@ export function importFluView({
           // Also used when v5 answered empty and this is the retry: the key passed
           // above is '' on the v5 route, which would send the retry anonymously.
           apiKey: auth ?? '',
+          // Titled with `lag`, which v4 honours - see importFluSurv.
+          title: appendIssueToTitle(`[API] ILINet (aka FluView): ${regionLabel}`, { issues, lag }),
         },
         v5Geo == null
           ? null
@@ -1213,6 +1223,8 @@ export function importFluViewClinical({
           userParams: { regions, issues, lag },
           columns: ['total_specimens', 'total_a', 'total_b', 'percent_positive', 'percent_a', 'percent_b'],
           baseUrl: ENDPOINT,
+          // Titled with `lag`, which v4 honours - see importFluSurv.
+          title: appendIssueToTitle(`[API] FluView Clinical: ${regionLabel}`, { issues, lag }),
         },
         v5Geo == null
           ? null
