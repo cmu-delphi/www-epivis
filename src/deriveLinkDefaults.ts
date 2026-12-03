@@ -105,7 +105,11 @@ function endpointParams(endpoint: string, params: unknown[]): Record<string, unk
   return r;
 }
 
-function patchDataSet(title: string, color: string, customTitle: string) {
+// `claimed` holds the datasets earlier link entries already took from a shared,
+// de-duplicated load (see loadImpl). An entry that asks for one of those again -
+// the same series under a second title or color - gets its own copy, so the two
+// plot and toggle independently instead of the later one restyling the earlier.
+function patchDataSet(title: string, color: string, customTitle: string, claimed: Set<DataSet>) {
   return (dg: DataGroup | null) => {
     if (!dg) {
       return null;
@@ -113,12 +117,17 @@ function patchDataSet(title: string, color: string, customTitle: string) {
     const datasets = flatten(dg);
     // Exact title match; if none (e.g. NWSS names datasets "Sewershed: <geo_value>" while
     // externally generated links may say "value"), fall back to a single unambiguous dataset.
-    const d = datasets.find((di) => di.title === title) ?? (datasets.length === 1 ? datasets[0] : undefined);
-    if (d) {
-      d.color = color;
-      d.customTitle = customTitle;
+    const found = datasets.find((di) => di.title === title) ?? (datasets.length === 1 ? datasets[0] : undefined);
+    if (!found) {
+      return found;
     }
-    return d;
+    if (claimed.has(found)) {
+      return new DataSet(found.data, found.title, found.params, customTitle, color);
+    }
+    claimed.add(found);
+    found.color = color;
+    found.customTitle = customTitle;
+    return found;
   };
 }
 
@@ -126,6 +135,7 @@ export function initialLoader(datasets: ILinkConfig['datasets']) {
   return (add: (dataset: DataSet | DataGroup) => void): Promise<DataSet[]> => {
     const resolvedDataSets: (Promise<DataSet | null | undefined> | DataSet)[] = [];
     const loadingDataSets: Map<string, Promise<DataGroup | null>> = new Map();
+    const claimed = new Set<DataSet>();
 
     // Add each dataset to the chart as soon as its own request resolves, so a single
     // dataset that errors, returns no data, or shows a blocking modal can't prevent the
@@ -147,7 +157,14 @@ export function initialLoader(datasets: ILinkConfig['datasets']) {
         console.warn('cannot load data', params);
         return;
       }
-      const key = `${endpoint}:${JSON.stringify(params)}`;
+      // One request per distinct import, shared by every link entry that only differs
+      // in which of its series it shows. `custom_title` is display-only - no importer
+      // reads it - yet epiportal sets a different one on each entry, so keeping it in
+      // the key sent one request per series: 110 instead of 17 for an ILINet selection
+      // of 17 indicators, enough to hit the anonymous 60-per-hour API limit.
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { custom_title, ...requestParams } = params;
+      const key = `${endpoint}:${JSON.stringify(requestParams)}`;
       const existing = loadingDataSets.get(key);
 
       /* eslint-disable @typescript-eslint/restrict-template-expressions */
@@ -174,11 +191,11 @@ export function initialLoader(datasets: ILinkConfig['datasets']) {
       /* eslint-enable @typescript-eslint/restrict-template-expressions */
 
       if (existing) {
-        void track(existing.then(patchDataSet(title, color, customTitle)));
+        void track(existing.then(patchDataSet(title, color, customTitle, claimed)));
       } else {
         const loadingDataSet = func(params);
         loadingDataSets.set(key, loadingDataSet);
-        void track(loadingDataSet.then(patchDataSet(title, color, customTitle)));
+        void track(loadingDataSet.then(patchDataSet(title, color, customTitle, claimed)));
       }
     }
 
