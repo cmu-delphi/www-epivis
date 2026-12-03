@@ -434,6 +434,11 @@ export function fetchPopHiveExtraKeyValues(api_key: string): Promise<PopHiveExtr
     });
 }
 
+// Group-title suffix naming a v5 fill_method, empty when none was asked for.
+function fillMethodSuffix(fill_method: string | null | undefined): string {
+  return fill_method ? `, fill_method:${fill_method}` : '';
+}
+
 export function importPopHive({
   signal,
   geo_type,
@@ -449,7 +454,11 @@ export function importPopHive({
   fill_method: string;
   api_key: string;
 }): Promise<DataGroup | null> {
-  const title = `[API] PopHive: pophive:${signal} (${geo_type}:${geo_value}, ${extra_keys})`;
+  // fill_method selects different data, and loadDataSet rejects a group whose title is
+  // already loaded, so it has to be in the title for each method to be importable.
+  const title = `[API] PopHive: pophive:${signal} (${geo_type}:${geo_value}, ${extra_keys}${fillMethodSuffix(
+    fill_method,
+  )})`;
   if (!api_key && get(storeApiKeys)) {
     api_key = get(apiKey);
   }
@@ -519,7 +528,10 @@ export function importNwss({
   // prefer the county name (geo_label) over the raw, potentially long comma-separated
   // list of sewershed ids in geo_value for the group title/selection label
   const geoDisplay = geo_label || geo_value;
-  const title = `[API] NWSS: nwss:${signal} (${geo_type}:${geoDisplay}${nwssSource ? `, ${nwssSource}` : ''})`;
+  // fill_method is in the title for the same reason as PopHive's.
+  const title = `[API] NWSS: nwss:${signal} (${geo_type}:${geoDisplay}${
+    nwssSource ? `, ${nwssSource}` : ''
+  }${fillMethodSuffix(fill_method)})`;
   if (!api_key && get(storeApiKeys)) {
     api_key = get(apiKey);
   }
