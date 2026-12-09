@@ -95,13 +95,27 @@ export function fetchImpl<T>(url: URL): Promise<T> {
 // generic epidata loader
 type ResponseSchema = 'v4' | 'v5';
 
+// How a v5 response's rows are split into series: either a column whose value names
+// the series, or a function deriving the name from the whole row (for sources where
+// one column is not enough, e.g. FluView ILINet's signal + age_group). A null key
+// means the row has no series of its own.
+export type SeriesKey = string | ((row: Record<string, unknown>) => string | null);
+
+function seriesKeyOf(seriesKey: SeriesKey, row: Record<string, unknown>): string | null {
+  if (typeof seriesKey === 'function') {
+    return seriesKey(row);
+  }
+  const value = row?.[seriesKey];
+  return value != null ? String(value) : null;
+}
+
 function loadEpidata(
   name: string,
   epidata: Record<string, unknown>[],
   columns: string[],
   columnRenamings: Record<string, string>,
   params: Record<string, unknown>,
-  seriesKey: string | undefined,
+  seriesKey: SeriesKey | undefined,
   responseSchema: ResponseSchema,
 ): DataGroup {
   const datasets: DataSet[] = [];
@@ -137,7 +151,7 @@ function loadEpidata(
           throw new Error(`missing reference_time column in response`);
         }
       }
-      const key = seriesKey && row?.[seriesKey] != null ? String(row[seriesKey]) : '';
+      const key = (seriesKey && seriesKeyOf(seriesKey, row)) ?? '';
       const bucket = seriesPoints.get(key) ?? [];
       bucket.push(new EpiPoint(date, row[col] as number));
       seriesPoints.set(key, bucket);
@@ -145,7 +159,11 @@ function loadEpidata(
 
     for (const [key, points] of seriesPoints) {
       points.sort((a, b) => a.getDate().getIndex() - b.getDate().getIndex());
-      if (points.length > 0) {
+      // A series whose every value is null has nothing to plot. Individual null
+      // points are kept (the chart draws them as gaps), but an all-null series is
+      // dropped so it neither shows up as an empty indicator nor counts as data -
+      // v5 in particular can return a full set of rows with `value: null`.
+      if (points.some((point) => point.getValue() != null)) {
         const base = colRenamings.has(col) ? colRenamings.get(col)! : col;
         // An empty renaming means "the series key alone is the name" - used by v5
         // variants whose single `value` column is split into series by `seriesKey`,
@@ -182,12 +200,15 @@ export function loadDataSet(
   additionalLabels: Record<string, string> = {},
   baseUrl: string = ENDPOINT,
   apiPath: string = endpoint,
-  seriesKey?: string,
+  seriesKey?: SeriesKey,
   expectedSeriesKeyValues?: string[],
   // extra fields stored on the resulting DataSets for display/title purposes only
   // (e.g. a human-readable label) - never sent as part of the API request
   displayParams: Record<string, unknown> = {},
   responseSchema: ResponseSchema = 'v4',
+  // called instead of showing the "returned no data" alert when the response has
+  // nothing plottable - lets a caller retry the request elsewhere (e.g. on v4)
+  onNoData?: () => Promise<DataGroup | null>,
 ): Promise<DataGroup | null> {
   const duplicates = get(expandedDataGroups).filter((d) => d.title == title);
   if (duplicates.length > 0) {
@@ -227,15 +248,20 @@ export function loadDataSet(
         );
         let missingKeys: string[] = [];
         if (seriesKey && expectedSeriesKeyValues && expectedSeriesKeyValues.length > 0) {
+          // Only rows carrying at least one non-null value count, so a key whose
+          // rows are all null is reported as missing, matching the dropped series.
           const actualKeys = new Set(
             res
-              .map((row) => row[seriesKey])
-              .filter((value) => value != null)
-              .map((value) => String(value)),
+              .filter((row) => columns.some((col) => row[col] != null))
+              .map((row) => seriesKeyOf(seriesKey, row))
+              .filter((value): value is string => value != null),
           );
           missingKeys = expectedSeriesKeyValues.filter((key) => !actualKeys.has(key));
         }
         if (data.datasets.length == 0) {
+          if (onNoData) {
+            return onNoData();
+          }
           return UIkit.modal
             .alert(
               `
@@ -303,15 +329,26 @@ export interface FallbackRequestVariant {
   // explicitly whenever the URL path differs from the persisted `endpoint` key
   // (e.g. a v5 variant using the `viz` path under a `covidcast`-keyed endpoint).
   apiPath?: string;
-  seriesKey?: string;
+  seriesKey?: SeriesKey;
   expectedSeriesKeyValues?: string[];
   displayParams?: Record<string, unknown>;
+  // Credential for this variant's host, overriding loadDataSetWithFallback's
+  // `api_key`. Lets a v4 variant keep a v4-only key (e.g. FluView's `auth`) for the
+  // retry after an empty v5 answer, when `api_key` was chosen for the v5 request.
+  apiKey?: string;
+  // Group title for this variant's data, overriding loadDataSetWithFallback's
+  // `title`. Lets a v4 variant name a parameter v5 cannot honour (e.g. `lag`): the
+  // title passed in describes the v5 request, so a retry on v4 after an empty v5
+  // answer would otherwise label lagged data as unlagged.
+  title?: string;
 }
 
 // Checks v5 metadata for (source, signal) and dispatches to loadDataSet with
-// whichever of `v4`/`v5` request shapes matches. The routing decision is
-// made once, up front, from cached metadata - never retried based on
-// whether the chosen request itself succeeds (see spec's Non-goals).
+// whichever of `v4`/`v5` request shapes matches. The routing decision is made
+// up front from cached metadata, with one exception: if v5 answers but with
+// nothing plottable (no rows, or rows whose values are all null - v5 lists
+// signals in metadata for geos it has no values for), the request is retried
+// once on v4. Failed v5 requests (HTTP/network errors) are not retried.
 //
 // A null `v5` variant pins the request to v4 regardless of what the metadata
 // says. Callers use this for selections v5 cannot express at all - e.g. a
@@ -326,16 +363,18 @@ export function loadDataSetWithFallback(
   v4: FallbackRequestVariant,
   v5: FallbackRequestVariant | null,
 ): Promise<DataGroup | null> {
-  return (v5 == null ? Promise.resolve(false) : isAvailableInV5(source, signal)).then((useV5) => {
-    const variant = useV5 && v5 != null ? v5 : v4;
-    const responseSchema: ResponseSchema = useV5 ? 'v5' : 'v4';
-    return loadDataSet(
-      title,
+  const load = (
+    variant: FallbackRequestVariant,
+    responseSchema: ResponseSchema,
+    onNoData?: () => Promise<DataGroup | null>,
+  ) =>
+    loadDataSet(
+      variant.title ?? title,
       variant.endpoint,
       variant.fixedParams,
       variant.userParams,
       variant.columns,
-      api_key,
+      variant.apiKey ?? api_key,
       variant.columnRenamings ?? {},
       additionalLabels,
       variant.baseUrl,
@@ -344,7 +383,16 @@ export function loadDataSetWithFallback(
       variant.expectedSeriesKeyValues,
       variant.displayParams ?? {},
       responseSchema,
+      onNoData,
     );
+  return (v5 == null ? Promise.resolve(false) : isAvailableInV5(source, signal)).then((useV5) => {
+    if (useV5 && v5 != null) {
+      return load(v5, 'v5', () => {
+        console.warn(`v5 returned no values for ${source}:${signal}; falling back to v4`);
+        return load(v4, 'v4');
+      });
+    }
+    return load(v4, 'v4');
   });
 }
 
@@ -391,20 +439,31 @@ export function fetchPopHiveExtraKeyValues(api_key: string): Promise<PopHiveExtr
     });
 }
 
+// Group-title suffix naming a v5 fill_method, empty when none was asked for.
+function fillMethodSuffix(fill_method: string | null | undefined): string {
+  return fill_method ? `, fill_method:${fill_method}` : '';
+}
+
 export function importPopHive({
   signal,
   geo_type,
   geo_value,
   extra_keys,
+  fill_method,
   api_key,
 }: {
   signal: string;
   geo_type: string;
   geo_value: string;
   extra_keys: string;
+  fill_method: string;
   api_key: string;
 }): Promise<DataGroup | null> {
-  const title = `[API] PopHive: pophive:${signal} (${geo_type}:${geo_value}, ${extra_keys})`;
+  // fill_method selects different data, and loadDataSet rejects a group whose title is
+  // already loaded, so it has to be in the title for each method to be importable.
+  const title = `[API] PopHive: pophive:${signal} (${geo_type}:${geo_value}, ${extra_keys}${fillMethodSuffix(
+    fill_method,
+  )})`;
   if (!api_key && get(storeApiKeys)) {
     api_key = get(apiKey);
   }
@@ -419,7 +478,7 @@ export function importPopHive({
     title,
     'pophive',
     {},
-    { source: 'pophive', signal, geo_type, geo_value, extra_keys },
+    { source: 'pophive', signal, geo_type, geo_value, extra_keys, fill_method },
     ['value'],
     api_key,
     {},
@@ -475,7 +534,10 @@ export function importNwss({
   // prefer the county name (geo_label) over the raw, potentially long comma-separated
   // list of sewershed ids in geo_value for the group title/selection label
   const geoDisplay = geo_label || geo_value;
-  const title = `[API] NWSS: nwss:${signal} (${geo_type}:${geoDisplay}${nwssSource ? `, ${nwssSource}` : ''})`;
+  // fill_method is in the title for the same reason as PopHive's.
+  const title = `[API] NWSS: nwss:${signal} (${geo_type}:${geoDisplay}${
+    nwssSource ? `, ${nwssSource}` : ''
+  }${fillMethodSuffix(fill_method)})`;
   if (!api_key && get(storeApiKeys)) {
     api_key = get(apiKey);
   }
@@ -851,6 +913,9 @@ export function importFluSurv({
           userParams: { locations, issues, lag },
           columns: FLUSURV_RATE_SIGNALS,
           baseUrl: ENDPOINT,
+          // v4 honours `lag`, so its data - including a retry after an empty v5
+          // answer, when `title` above has dropped the lag - is titled with it.
+          title: appendIssueToTitle(`[API] FluSurv: ${regionLabel}`, { issues, lag }),
         },
         {
           // `endpoint` stays 'flusurv': it is the key persisted as `params._endpoint`
@@ -892,31 +957,56 @@ export function importFluSurv({
     });
 }
 
-// v5 signal names for ILINet. These deliberately keep v5's own spelling for the
-// age buckets (num_ili_age_0_4 and friends) rather than remapping them onto v4's
-// opaque num_age_0..5 indices: the v5 names state the age range outright, and an
-// incorrect index mapping would mislabel a series with no visible symptom.
-const FLUVIEW_ILINET_SIGNALS = [
-  'wili',
-  'ili',
-  'num_ili',
-  'num_patients',
-  'num_providers',
-  'num_ili_age_0_4',
-  'num_ili_age_5_24',
-  'num_ili_age_25_49',
-  'num_ili_age_25_64',
-  'num_ili_age_50_64',
-  'num_ili_age_65',
-];
+// v5 signal names for ILINet. v5 has no per-age signals: the age breakdown is the
+// `age_group` extra key on `num_ili`, so one `num_ili` request returns every age
+// group, with 'all' being the overall count. Every other signal is 'all' only.
+const FLUVIEW_ILINET_SIGNALS = ['wili', 'ili', 'num_ili', 'num_patients', 'num_providers'];
+
+// v5 `num_ili` age_group -> v4 column. Confirmed against live data rather than
+// inferred: for nat, every pair below is equal on both APIs (201040 and 202340 for
+// all but 25-64, which v4 last reports in 2010; 199740 for that one). Naming the
+// series with the v4 columns keeps both routes producing the same series names,
+// which is what shared links and epiportal's links match on (e.g. title num_age_0).
+const FLUVIEW_ILINET_AGE_GROUP_TO_V4: Record<string, string> = {
+  '0-4': 'num_age_0',
+  '5-24': 'num_age_1',
+  '25-64': 'num_age_2',
+  '25-49': 'num_age_3',
+  '50-64': 'num_age_4',
+  '65+': 'num_age_5',
+};
+
+// Series key for v5 ILINet rows: the signal for the 'all' age group, the v4 age
+// column for an age-specific `num_ili` row. An age group with no v4 equivalent
+// keeps a readable, distinct name rather than being folded into `num_ili`.
+export function fluViewV5SeriesKey(row: Record<string, unknown>): string | null {
+  const signal = row.signal != null ? String(row.signal) : null;
+  const ageGroup = row.age_group != null ? String(row.age_group) : 'all';
+  if (signal == null || ageGroup === 'all') {
+    return signal;
+  }
+  return (signal === 'num_ili' ? FLUVIEW_ILINET_AGE_GROUP_TO_V4[ageGroup] : undefined) ?? `${signal} ${ageGroup}`;
+}
 
 // Signal used to probe v5 availability on behalf of all of FLUVIEW_ILINET_SIGNALS.
 export const FLUVIEW_SENTINEL_SIGNAL = 'wili';
 
+// The v4 regions v5 files as `state` under a different name, or that the v4 list
+// spells in lowercase (territories). v5's `state` geo_type also covers NYC and NY
+// minus NYC, under its own names. Each pair was checked against live data: for
+// ILINet every signal matches v4 exactly, over all 581-842 weeks each has.
+const FLUVIEW_V5_STATE_RENAMES: Record<string, string> = {
+  jfk: 'nyc',
+  ny_minus_jfk: 'ny_minus_nyc',
+  pr: 'pr',
+  vi: 'vi',
+};
+
 // v4 names every FluView region in one flat `regions` namespace; v5 splits them
-// across four geo types. Returns null for the regions v5 has no equivalent for at
-// all - `ny_minus_jfk`, the five territories and the three cities - which pins
-// those selections to v4 (see loadDataSetWithFallback's null `v5` variant).
+// across four geo types. Returns null for the regions v5 has no data for at all -
+// the other three territories (as, mp, gu) and the two remaining cities (ord, lax),
+// which v4 has nothing for either - which pins those selections to v4 (see
+// loadDataSetWithFallback's null `v5` variant).
 //
 // Case carries meaning in the v4 list and is what separates the groups here:
 // states are the only uppercase two-letter values, territories are lowercase.
@@ -935,7 +1025,36 @@ export function fluViewV5Geo(regions: string): { geo_type: string; geo_value: st
   if (/^[A-Z]{2}$/.test(regions)) {
     return { geo_type: 'state', geo_value: regions.toLowerCase() };
   }
-  return null;
+  const renamed = FLUVIEW_V5_STATE_RENAMES[regions];
+  return renamed != null ? { geo_type: 'state', geo_value: renamed } : null;
+}
+
+// Display label for a FluView region. Links built elsewhere (e.g. epiportal) may
+// spell a territory in uppercase, `PR`, where the region list has `pr`; v4 and
+// v5 both accept either, so the label lookup does too rather than showing '?'.
+function fluViewRegionLabel(regions: string): string {
+  const exact = fluViewRegions.find((d) => d.value === regions);
+  const lower = regions.toLowerCase();
+  return (exact ?? fluViewRegions.find((d) => d.value.toLowerCase() === lower))?.label ?? '?';
+}
+
+// v5 publishes no `wili` for state-level locations (states, NYC, NY minus NYC):
+// weighting by state population means nothing within one state, and v4's state
+// `wili` is identical to its `ili` (0 differences over 842 weeks for PA, CA, jfk
+// and ny_minus_jfk). So a state loaded from v5 gets its %wILI series from %ILI,
+// keeping %wILI - the default series, and what shared and epiportal links name -
+// available without v4. A group loaded from v4 already has %wILI and is left alone.
+function addStateWiliFromIli(group: DataGroup): void {
+  const datasets = group.datasets;
+  if (datasets.some((d) => d instanceof DataSet && d.title === '%wILI')) {
+    return;
+  }
+  const iliIndex = datasets.findIndex((d) => d instanceof DataSet && d.title === '%ILI');
+  if (iliIndex < 0) {
+    return;
+  }
+  const ili = datasets[iliIndex] as DataSet;
+  datasets.splice(iliIndex, 0, new DataSet(ili.data, '%wILI', ili.params));
 }
 
 export function importFluView({
@@ -949,7 +1068,7 @@ export function importFluView({
   lag?: number | null;
   auth?: string;
 }): Promise<DataGroup | null> {
-  const regionLabel = fluViewRegions.find((d) => d.value === regions)?.label ?? '?';
+  const regionLabel = fluViewRegionLabel(regions);
   const additionalLabels = {
     titleLabel: 'ILINet (aka FluView)',
     selectionLabel: 'location: ' + regionLabel,
@@ -998,6 +1117,11 @@ export function importFluView({
             ili: '%ILI',
           },
           baseUrl: ENDPOINT,
+          // Also used when v5 answered empty and this is the retry: the key passed
+          // above is '' on the v5 route, which would send the retry anonymously.
+          apiKey: auth ?? '',
+          // Titled with `lag`, which v4 honours - see importFluSurv.
+          title: appendIssueToTitle(`[API] ILINet (aka FluView): ${regionLabel}`, { issues, lag }),
         },
         v5Geo == null
           ? null
@@ -1019,13 +1143,16 @@ export function importFluView({
               // the two percentage signals keep the v4 display names so `defaultEnabled`
               // and shared-link title matching survive a v4/v5 switch.
               columnRenamings: { value: '', wili: '%wILI', ili: '%ILI' },
-              seriesKey: 'signal',
+              seriesKey: fluViewV5SeriesKey,
               displayParams: { regions, issues },
               baseUrl: CAST_API_V5_ENDPOINT,
             },
       );
     })
     .then((ds) => {
+      if (ds instanceof DataGroup && v5Geo?.geo_type === 'state') {
+        addStateWiliFromIli(ds);
+      }
       // get inside the Promise and make sure its not null,
       // then enable display of 'percent weighted ILI' data
       if (ds instanceof DataGroup) {
@@ -1064,7 +1191,7 @@ export function importFluViewClinical({
   issues?: number | null;
   lag?: number | null;
 }): Promise<DataGroup | null> {
-  const regionLabel = fluViewRegions.find((d) => d.value === regions)?.label ?? '?';
+  const regionLabel = fluViewRegionLabel(regions);
   const additionalLabels = {
     titleLabel: 'FluView Clinical',
     selectionLabel: 'location: ' + regionLabel,
@@ -1098,6 +1225,8 @@ export function importFluViewClinical({
           userParams: { regions, issues, lag },
           columns: ['total_specimens', 'total_a', 'total_b', 'percent_positive', 'percent_a', 'percent_b'],
           baseUrl: ENDPOINT,
+          // Titled with `lag`, which v4 honours - see importFluSurv.
+          title: appendIssueToTitle(`[API] FluView Clinical: ${regionLabel}`, { issues, lag }),
         },
         v5Geo == null
           ? null
